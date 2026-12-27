@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import asyncio
 from collections.abc import Iterable
 from datetime import date, datetime, time, timedelta
@@ -10,7 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.catalog import brand_display, category_display
-from app.core.security import get_password_hash
+from app.core.security import get_app_env, get_password_hash
 from app.database import AsyncSessionLocal, Base, engine
 from app.models import (
     Appointment,
@@ -968,7 +969,18 @@ async def print_current_counts(session: AsyncSession) -> None:
         print(f"  {label}: {total}")
 
 
-async def main() -> None:
+def require_demo_reset(reset_confirmed: bool) -> None:
+    if get_app_env() != "development":
+        raise RuntimeError("Demo seeding is disabled outside development.")
+    if not reset_confirmed:
+        raise RuntimeError(
+            "Demo seeding replaces existing transactions and demo-account passwords. "
+            "Pass --reset only for a disposable demo database."
+        )
+
+
+async def main(*, reset_confirmed: bool = False) -> None:
+    require_demo_reset(reset_confirmed)
     await ensure_schema()
     async with AsyncSessionLocal() as session:
         async with session.begin():
@@ -984,4 +996,7 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    parser = argparse.ArgumentParser(description="Seed a disposable HearFlow demo database.")
+    parser.add_argument("--reset", action="store_true", help="Confirm replacement of demo data and transactions.")
+    args = parser.parse_args()
+    asyncio.run(main(reset_confirmed=args.reset))

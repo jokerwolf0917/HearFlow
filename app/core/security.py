@@ -44,9 +44,20 @@ def _get_setting(key: str, default: str | None = None) -> str | None:
     return default
 
 
+def get_app_env() -> str:
+    return (_get_setting("APP_ENV", "development") or "development").lower()
+
+
 SECRET_KEY = _get_setting("JWT_SECRET_KEY")
 if not SECRET_KEY:
     raise RuntimeError("JWT_SECRET_KEY is not configured. Please set it in .env or your environment.")
+
+if get_app_env() != "development":
+    if len(SECRET_KEY) < 32 or SECRET_KEY.lower() in {
+        "change-me-in-production",
+        "replace-with-a-long-random-secret",
+    }:
+        raise RuntimeError("Use a long, random JWT_SECRET_KEY outside development.")
 
 ACCESS_TOKEN_EXPIRE_MINUTES = int(_get_setting("ACCESS_TOKEN_EXPIRE_MINUTES", "480") or "480")
 

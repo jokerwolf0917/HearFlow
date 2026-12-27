@@ -34,13 +34,18 @@ async def get_current_active_user(
     except (TypeError, ValueError) as exc:
         raise credentials_exception from exc
 
-    employee = await session.get(Employee, employee_id)
-    if employee is None or not employee.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Inactive or missing employee account",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+    # Finish the read-only authentication transaction before route handlers
+    # open their own write transaction. The detached principal keeps loaded
+    # scalar fields valid if a later write rolls back or retries.
+    async with session.begin():
+        employee = await session.get(Employee, employee_id)
+        if employee is None or not employee.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Inactive or missing employee account",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        session.expunge(employee)
 
     return employee
 

@@ -6,7 +6,7 @@ from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -140,6 +140,14 @@ class ClearDirtyDataRequest(BaseModel):
     store_id: uuid.UUID
 
 
+def _require_store_access(current_user: Employee, store_id: uuid.UUID) -> None:
+    if current_user.role != EmployeeRole.ADMIN and current_user.store_id != store_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="只能操作当前门店的库存",
+        )
+
+
 async def _ensure_store_exists(session: AsyncSession, store_id: uuid.UUID, detail: str) -> Store:
     store = await session.get(Store, store_id)
     if store is None:
@@ -163,7 +171,7 @@ async def _get_or_create_inventory(
         select(Inventory).where(
             Inventory.store_id == store_id,
             Inventory.product_id == product_id,
-        )
+        ).with_for_update()
     )
     inventory = result.scalar_one_or_none()
     if inventory is None:
@@ -200,6 +208,7 @@ async def stock_in(
     session: AsyncSession = Depends(get_db),
     current_user: Employee = Depends(get_current_active_user),
 ) -> StockInResponse:
+    _require_store_access(current_user, payload.store_id)
     current_time = payload.transaction_date or datetime.now(timezone.utc)
 
     for attempt in range(2):
@@ -261,6 +270,8 @@ async def create_transfer(
     session: AsyncSession = Depends(get_db),
     current_user: Employee = Depends(get_current_active_user),
 ) -> TransferResponse:
+    # Staff may transfer stock out of their own store to another store.
+    _require_store_access(current_user, payload.from_store_id)
     transaction_time = payload.transaction_date or datetime.now(timezone.utc)
 
     try:
@@ -269,21 +280,27 @@ async def create_transfer(
             to_store = await _ensure_store_exists(session, payload.to_store_id, "调入门店不存在")
             product = await _ensure_product_exists(session, payload.product_id)
 
+            # Lock both existing rows in a stable order, including the
+            # destination, to avoid lost updates from concurrent operations.
             result = await session.execute(
                 select(Inventory)
                 .where(
-                    Inventory.store_id == payload.from_store_id,
+                    Inventory.store_id.in_([payload.from_store_id, payload.to_store_id]),
                     Inventory.product_id == payload.product_id,
                 )
+                .order_by(Inventory.store_id)
                 .with_for_update()
             )
-            source_inventory = result.scalar_one_or_none()
+            inventory_by_store = {row.store_id: row for row in result.scalars()}
+            source_inventory = inventory_by_store.get(payload.from_store_id)
 
             if source_inventory is None or source_inventory.quantity < payload.quantity:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="调出门店库存不足")
 
             source_inventory.quantity -= payload.quantity
-            target_inventory = await _get_or_create_inventory(session, payload.to_store_id, payload.product_id)
+            target_inventory = inventory_by_store.get(payload.to_store_id)
+            if target_inventory is None:
+                target_inventory = await _get_or_create_inventory(session, payload.to_store_id, payload.product_id)
             target_inventory.quantity += payload.quantity
             await session.flush()
 
@@ -520,19 +537,32 @@ async def get_ledger_history(
 @router.get("/dashboard-metrics", response_model=DashboardMetrics, status_code=status.HTTP_200_OK)
 async def get_dashboard_metrics(
     session: AsyncSession = Depends(get_db),
+    current_user: Employee = Depends(get_current_active_user),
 ) -> DashboardMetrics:
     try:
-        total_inventory_items = await session.scalar(select(func.count(Inventory.id)))
-        today_stock_in_count = await session.scalar(
-            select(func.count(InventoryLedger.id)).where(
-                InventoryLedger.reference_type == "inbound",
-                func.date(InventoryLedger.created_at) == func.current_date(),
+        inventory_stmt = select(func.count(Inventory.id))
+        stock_in_stmt = select(func.count(InventoryLedger.id)).where(
+            InventoryLedger.reference_type == "inbound",
+            func.date(InventoryLedger.created_at) == func.current_date(),
+        )
+        transfer_stmt = select(func.count(Transfer.id)).where(func.date(Transfer.created_at) == func.current_date())
+        low_stock_stmt = select(func.count(Inventory.id)).where(Inventory.quantity <= 5)
+
+        if current_user.role != EmployeeRole.ADMIN:
+            if current_user.store_id is None:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="当前账号未绑定门店")
+            store_id = current_user.store_id
+            inventory_stmt = inventory_stmt.where(Inventory.store_id == store_id)
+            stock_in_stmt = stock_in_stmt.where(InventoryLedger.store_id == store_id)
+            transfer_stmt = transfer_stmt.where(
+                or_(Transfer.from_store_id == store_id, Transfer.to_store_id == store_id)
             )
-        )
-        today_transfer_count = await session.scalar(
-            select(func.count(Transfer.id)).where(func.date(Transfer.created_at) == func.current_date())
-        )
-        low_stock_warning_count = await session.scalar(select(func.count(Inventory.id)).where(Inventory.quantity <= 5))
+            low_stock_stmt = low_stock_stmt.where(Inventory.store_id == store_id)
+
+        total_inventory_items = await session.scalar(inventory_stmt)
+        today_stock_in_count = await session.scalar(stock_in_stmt)
+        today_transfer_count = await session.scalar(transfer_stmt)
+        low_stock_warning_count = await session.scalar(low_stock_stmt)
 
         return DashboardMetrics(
             total_inventory_items=int(total_inventory_items or 0),
