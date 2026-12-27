@@ -351,6 +351,23 @@ class RepairRecord(TimestampMixin, Base):
     handler: Mapped["Employee | None"] = relationship(back_populates="handled_repairs")
 
 
+class RepairWorkflowEvent(TimestampMixin, Base):
+    """Append-only history of operational updates to a repair."""
+
+    __tablename__ = "repair_workflow_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    repair_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("repair_records.id"), nullable=False, index=True)
+    actor_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("employees.id"), nullable=False, index=True)
+    previous_status: Mapped[str] = mapped_column(String(20), nullable=False)
+    new_status: Mapped[str] = mapped_column(String(20), nullable=False)
+    previous_due_date: Mapped[date] = mapped_column(Date, nullable=False)
+    new_due_date: Mapped[date] = mapped_column(Date, nullable=False)
+    note: Mapped[str | None] = mapped_column(String(500), nullable=True)
+
+    actor: Mapped["Employee"] = relationship()
+
+
 class FittingRecord(TimestampMixin, Base):
     __tablename__ = "fitting_records"
 

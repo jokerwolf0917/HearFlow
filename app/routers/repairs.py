@@ -1,21 +1,30 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import csv
 import io
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timezone
+from typing import Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import or_, select
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.database import get_db
-from app.models import Customer, Employee, EmployeeRole, RepairRecord, RepairStatus, Store
+from app.models import Customer, Employee, EmployeeRole, RepairRecord, RepairStatus, RepairWorkflowEvent, Store
 from app.routers.deps import get_current_employee, require_admin
-from app.schemas.repairs import RepairImportResult, RepairRecordCreate, RepairRecordResponse
+from app.schemas.repairs import (
+    RepairImportResult,
+    RepairQueueResponse,
+    RepairQueueSummary,
+    RepairRecordCreate,
+    RepairRecordResponse,
+    RepairWorkflowEventResponse,
+    RepairWorkflowUpdate,
+)
 
 router = APIRouter(prefix="/api/repairs", tags=["repairs"])
 
@@ -93,6 +102,174 @@ def _parse_status(value: str | None) -> RepairStatus:
     return RepairStatus.PENDING
 
 
+def _queue_filters(search: str | None, store_id: uuid.UUID | None) -> list:
+    filters = []
+    if search and search.strip():
+        keyword = f"%{search.strip()}%"
+        filters.append(or_(
+            RepairRecord.customer.has(Customer.name.ilike(keyword)),
+            RepairRecord.customer.has(Customer.phone.ilike(keyword)),
+            RepairRecord.machine_model.ilike(keyword),
+        ))
+    if store_id is not None:
+        filters.append(RepairRecord.store_id == store_id)
+    return filters
+
+
+def _repair_options():
+    return (
+        selectinload(RepairRecord.customer),
+        selectinload(RepairRecord.store),
+        selectinload(RepairRecord.handler),
+    )
+
+
+@router.get("/workbench", response_model=RepairQueueResponse)
+async def repair_workbench(
+    search: str | None = Query(default=None, max_length=255),
+    store_id: uuid.UUID | None = Query(default=None),
+    queue: Literal["all", "open", "overdue", "today", "due_soon", "upcoming", "delivered"] = "open",
+    as_of: date | None = Query(default=None),
+    page: int = Query(default=1, ge=1, le=100000),
+    page_size: int = Query(default=10, ge=1, le=100),
+    session: AsyncSession = Depends(get_db),
+    current_employee: Employee = Depends(get_current_employee),
+) -> RepairQueueResponse:
+    scoped_store_id = await _resolve_store_scope(
+        session=session, current_employee=current_employee, requested_store_id=store_id,
+    )
+    report_date = as_of or date.today()
+    soon_end = date.fromordinal(min(date.max.toordinal(), report_date.toordinal() + 3))
+    filters = _queue_filters(search, scoped_store_id)
+    is_open = RepairRecord.status != RepairStatus.DELIVERED
+    predicates = {
+        "open": is_open,
+        "overdue": is_open & (RepairRecord.due_date < report_date),
+        "today": is_open & (RepairRecord.due_date == report_date),
+        "due_soon": is_open & (RepairRecord.due_date > report_date) & (RepairRecord.due_date <= soon_end),
+        "upcoming": is_open & (RepairRecord.due_date > soon_end),
+        "delivered": RepairRecord.status == RepairStatus.DELIVERED,
+    }
+    # The counters represent the same store and search scope before the queue
+    # filter is applied; completed repairs never enter the deadline buckets.
+    counters = select(
+        func.count(RepairRecord.id).label("all"),
+        *(func.coalesce(func.sum(case((predicate, 1), else_=0)), 0).label(key)
+          for key, predicate in predicates.items()),
+    ).where(*filters)
+    counts = (await session.execute(counters)).mappings().one()
+    summary = RepairQueueSummary(**counts)
+    total = counts[queue]
+
+    stmt = select(RepairRecord).options(*_repair_options()).where(*filters)
+    if queue != "all":
+        stmt = stmt.where(predicates[queue])
+    stmt = stmt.order_by(
+        case((RepairRecord.status == RepairStatus.DELIVERED, 1), else_=0),
+        RepairRecord.due_date,
+        RepairRecord.receive_date,
+        RepairRecord.id,
+    ).offset((page - 1) * page_size).limit(page_size)
+    repairs = (await session.scalars(stmt)).all()
+    return RepairQueueResponse(
+        items=[_serialize_repair(repair) for repair in repairs],
+        total=total, page=page, page_size=page_size, as_of=report_date, summary=summary,
+    )
+
+
+async def _get_scoped_repair(
+    session: AsyncSession, repair_id: uuid.UUID, employee: Employee, *, lock: bool = False,
+) -> RepairRecord:
+    store_id = await _resolve_store_scope(
+        session=session, current_employee=employee, requested_store_id=None,
+    )
+    stmt = select(RepairRecord).where(RepairRecord.id == repair_id)
+    if store_id is not None:
+        stmt = stmt.where(RepairRecord.store_id == store_id)
+    if lock:
+        stmt = stmt.with_for_update()
+    repair = await session.scalar(stmt)
+    if repair is None:
+        # Do not disclose that another store's repair exists.
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="维修记录不存在")
+    return repair
+
+
+@router.get("/{repair_id}/workflow", response_model=list[RepairWorkflowEventResponse])
+async def repair_workflow_history(
+    repair_id: uuid.UUID,
+    session: AsyncSession = Depends(get_db),
+    current_employee: Employee = Depends(get_current_employee),
+) -> list[RepairWorkflowEventResponse]:
+    await _get_scoped_repair(session, repair_id, current_employee)
+    stmt = select(RepairWorkflowEvent).options(selectinload(RepairWorkflowEvent.actor)).where(
+        RepairWorkflowEvent.repair_id == repair_id,
+    ).order_by(RepairWorkflowEvent.created_at.desc(), RepairWorkflowEvent.id.desc())
+    events = (await session.scalars(stmt)).all()
+    return [RepairWorkflowEventResponse(
+        id=event.id, actor_id=event.actor_id, actor_name=event.actor.username,
+        previous_status=event.previous_status, new_status=event.new_status,
+        previous_due_date=event.previous_due_date, new_due_date=event.new_due_date,
+        note=event.note, created_at=event.created_at,
+    ) for event in events]
+
+
+@router.patch("/{repair_id}/workflow", response_model=RepairRecordResponse)
+async def update_repair_workflow(
+    repair_id: uuid.UUID,
+    payload: RepairWorkflowUpdate,
+    session: AsyncSession = Depends(get_db),
+    current_employee: Employee = Depends(get_current_employee),
+) -> RepairRecordResponse:
+    # A row lock serializes PostgreSQL writers. The client supplies the state
+    # it saw, so a stale form cannot silently overwrite a newer change.
+    repair = await _get_scoped_repair(session, repair_id, current_employee, lock=True)
+    if repair.status != payload.expected_status or repair.due_date != payload.expected_due_date:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="维修记录已更新，请刷新后重试")
+    if repair.status == RepairStatus.DELIVERED:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="已交付记录不可再次修改，请新建维修记录")
+
+    new_status = payload.status or repair.status
+    new_due_date = payload.due_date or repair.due_date
+    if new_due_date < repair.receive_date:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="预计交付日不能早于送修日")
+    if new_status == repair.status and new_due_date == repair.due_date and not payload.note:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="请选择状态、日期变更或填写跟进记录")
+
+    session.add(RepairWorkflowEvent(
+        repair_id=repair.id, actor_id=current_employee.id,
+        previous_status=repair.status.value, new_status=new_status.value,
+        previous_due_date=repair.due_date, new_due_date=new_due_date,
+        note=payload.note, created_at=datetime.now(timezone.utc),
+    ))
+    try:
+        # Compare-and-set also protects against stale status/date writers on
+        # databases where FOR UPDATE is not supported.
+        result = await session.execute(
+            update(RepairRecord).where(
+                RepairRecord.id == repair_id,
+                RepairRecord.status == payload.expected_status,
+                RepairRecord.due_date == payload.expected_due_date,
+            ).values(status=new_status, due_date=new_due_date)
+        )
+        if result.rowcount != 1:
+            await session.rollback()
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="维修记录已更新，请刷新后重试")
+        # Status/date and history are one transaction: no partial updates.
+        await session.commit()
+    except SQLAlchemyError as exc:
+        await session.rollback()
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="保存维修跟进失败") from exc
+
+    refreshed = await session.scalar(
+        select(RepairRecord).options(*_repair_options()).where(RepairRecord.id == repair_id)
+        .execution_options(populate_existing=True),
+    )
+    if refreshed is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="维修记录不存在")
+    return _serialize_repair(refreshed)
+
+
 @router.get("", response_model=list[RepairRecordResponse], status_code=status.HTTP_200_OK)
 async def get_repairs(
     search: str | None = Query(default=None),
@@ -140,10 +317,6 @@ async def create_repair(
     session: AsyncSession = Depends(get_db),
     current_employee: Employee = Depends(get_current_employee),
 ) -> RepairRecordResponse:
-    customer = await session.get(Customer, payload.customer_id)
-    if customer is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="客户不存在")
-
     scoped_store_id = await _resolve_store_scope(
         session=session,
         current_employee=current_employee,
@@ -151,6 +324,22 @@ async def create_repair(
     )
     if scoped_store_id is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="请指定门店")
+
+    customer = await session.get(Customer, payload.customer_id)
+    if customer is None or (
+        current_employee.role != EmployeeRole.ADMIN and customer.primary_store_id != scoped_store_id
+    ):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="客户不存在")
+
+    handler_id = payload.handled_by or current_employee.id
+    if current_employee.role != EmployeeRole.ADMIN and handler_id != current_employee.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="不能代替其他员工登记维修")
+    if handler_id != current_employee.id:
+        handler = await session.get(Employee, handler_id)
+        if handler is None or not handler.is_active or (
+            handler.role != EmployeeRole.ADMIN and handler.store_id != scoped_store_id
+        ):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="请选择当前门店的有效员工")
 
     duplicate_stmt = select(RepairRecord).where(
         RepairRecord.customer_id == payload.customer_id,
@@ -170,7 +359,7 @@ async def create_repair(
         due_date=payload.due_date,
         issue_description=payload.issue_description.strip() if payload.issue_description else None,
         status=payload.status,
-        handled_by=payload.handled_by or current_employee.id,
+        handled_by=handler_id,
     )
     session.add(repair)
 
@@ -221,7 +410,7 @@ async def import_repairs(
         issue_description = (row.get("issue_description") or row.get("故障描述") or "").strip() or None
         status = _parse_status(row.get("status") or row.get("状态"))
 
-        if not all([customer_name, customer_phone, store_name, machine_model, receive_date, due_date]):
+        if not all([customer_name, customer_phone, store_name, machine_model, receive_date, due_date]) or due_date < receive_date:
             skipped_count += 1
             continue
 
