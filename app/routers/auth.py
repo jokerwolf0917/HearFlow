@@ -4,30 +4,13 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.security import create_access_token, get_password_hash, verify_password
+from app.core.security import create_access_token, verify_password
 from app.database import get_db
-from app.models import Employee, EmployeeRole
+from app.models import Employee
 from app.schemas.auth import EmployeeInfo, LoginResponse
 
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
-
-
-async def ensure_default_admin(session: AsyncSession) -> None:
-    existing_admin = await session.scalar(select(Employee).where(Employee.username == "admin"))
-    if existing_admin is not None:
-        return
-
-    session.add(
-        Employee(
-            username="admin",
-            hashed_password=get_password_hash("admin"),
-            role=EmployeeRole.ADMIN,
-            store_id=None,
-            is_active=True,
-        )
-    )
-    await session.commit()
 
 
 @router.post("/login", response_model=LoginResponse, status_code=status.HTTP_200_OK)

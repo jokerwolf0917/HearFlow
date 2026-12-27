@@ -121,6 +121,8 @@ docker compose up -d --build
 
 ### 2. Seed demo data
 
+**Use only on a disposable demo database.** This explicitly replaces transactions and demo account passwords. Startup itself creates missing tables and never drops existing tables; an incompatible schema instead requires a backup and explicit migration.
+
 ```bash
 docker compose exec backend python seed.py --reset
 ```
@@ -137,11 +139,30 @@ Default demo credentials after seeding:
 
 - `admin / Demo123!`
 
+No default administrator is created on startup; seed the demo database before logging in.
+
+## Deployment safety
+
+The supplied Compose file is for local development only. Its published ports bind to loopback and its default database/JWT settings are for disposable demo data. Do not expose it to the Internet or use it with real customer records. Production needs a migrated database, separately provisioned accounts, strong database credentials, a random JWT secret of at least 32 characters and HTTPS. Set `APP_ENV` outside `development` to disable development schema initialization and demo seeding.
+
 ## Docker Files
 
 - Backend image: [Dockerfile](./Dockerfile)
 - Frontend image: [frontend/Dockerfile](./frontend/Dockerfile)
 - Compose stack: [docker-compose.yml](./docker-compose.yml)
+
+## Backend regression tests
+
+Install the development requirements and run the API/schema tests:
+
+```bash
+python -m venv .venv
+# Activate .venv, then:
+python -m pip install -r requirements-dev.txt
+python -m unittest discover -s tests -v
+```
+
+Tests use isolated synthetic SQLite databases. They do not connect to the configured application database.
 
 ## Repository Structure
 

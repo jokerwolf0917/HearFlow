@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: erp_password
       POSTGRES_DB: hearing_erp
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -24,14 +24,14 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://erp_user:erp_password@db:5432/hearing_erp
       APP_ENV: development
-      JWT_SECRET_KEY: change-me-in-production
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-change-me-in-production}
       ACCESS_TOKEN_EXPIRE_MINUTES: 480
-      CORS_ORIGINS: http://localhost:3000,http://127.0.0.1:3000,http://43.161.225.108:3000
+      CORS_ORIGINS: http://localhost:3000,http://127.0.0.1:3000
     depends_on:
       db:
         condition: service_healthy
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     networks:
       - erp_network
 
@@ -42,7 +42,7 @@ services:
     depends_on:
       - backend
     ports:
-      - "3000:80"
+      - "127.0.0.1:3000:80"
     networks:
       - erp_network
 
