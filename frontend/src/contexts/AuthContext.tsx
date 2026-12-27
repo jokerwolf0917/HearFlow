@@ -1,4 +1,5 @@
 import { createContext, useContext, useMemo, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import type { PropsWithChildren } from 'react';
 
 import { login as loginRequest, type IEmployee } from '../services/auth';
@@ -31,6 +32,7 @@ function readStoredEmployee(): IEmployee | null {
 }
 
 export function AuthProvider({ children }: PropsWithChildren): JSX.Element {
+  const queryClient = useQueryClient();
   const [token, setToken] = useState<string | null>(() => localStorage.getItem(ACCESS_TOKEN_KEY));
   const [employee, setEmployee] = useState<IEmployee | null>(() => readStoredEmployee());
 
@@ -41,19 +43,21 @@ export function AuthProvider({ children }: PropsWithChildren): JSX.Element {
       isAuthenticated: Boolean(token && employee),
       login: async (username: string, password: string) => {
         const response = await loginRequest(username, password);
+        queryClient.clear(); // Prevent a previous employee's cached records leaking into this session.
         localStorage.setItem(ACCESS_TOKEN_KEY, response.access_token);
         localStorage.setItem(EMPLOYEE_KEY, JSON.stringify(response.employee));
         setToken(response.access_token);
         setEmployee(response.employee);
       },
       logout: () => {
+        queryClient.clear();
         localStorage.removeItem(ACCESS_TOKEN_KEY);
         localStorage.removeItem(EMPLOYEE_KEY);
         setToken(null);
         setEmployee(null);
       },
     }),
-    [employee, token],
+    [employee, token, queryClient],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

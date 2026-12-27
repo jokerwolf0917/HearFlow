@@ -55,6 +55,37 @@ export interface RepairRecordResponse {
   handled_by_name: string | null;
 }
 
+export type RepairQueue = 'all' | 'open' | 'overdue' | 'today' | 'due_soon' | 'upcoming' | 'delivered';
+
+export interface RepairQueueResponse {
+  items: RepairRecordResponse[];
+  total: number;
+  page: number;
+  page_size: number;
+  as_of: string;
+  summary: Record<RepairQueue, number>;
+}
+
+export interface RepairWorkflowUpdate {
+  expected_status: RepairStatus;
+  expected_due_date: string;
+  status?: RepairStatus;
+  due_date?: string;
+  note?: string;
+}
+
+export interface RepairWorkflowEvent {
+  id: string;
+  actor_id: string;
+  actor_name: string;
+  previous_status: RepairStatus;
+  new_status: RepairStatus;
+  previous_due_date: string;
+  new_due_date: string;
+  note: string | null;
+  created_at: string;
+}
+
 export interface FittingRecordResponse {
   id: string;
   customer_id: string;
@@ -221,6 +252,30 @@ export async function getRepairs(params?: {
       search: params?.search?.trim() || undefined,
       store_id: params?.store_id || undefined,
     },
+  });
+  return response.data;
+}
+
+export async function getRepairWorkbench(params: {
+  search?: string;
+  store_id?: string;
+  queue: RepairQueue;
+  as_of: string;
+  page: number;
+  page_size: number;
+}): Promise<RepairQueueResponse> {
+  const response = await request.get<RepairQueueResponse>('/api/repairs/workbench', { params });
+  return response.data;
+}
+
+export async function getRepairWorkflow(repairId: string): Promise<RepairWorkflowEvent[]> {
+  const response = await request.get<RepairWorkflowEvent[]>(`/api/repairs/${repairId}/workflow`);
+  return response.data;
+}
+
+export async function updateRepairWorkflow(repairId: string, payload: RepairWorkflowUpdate): Promise<RepairRecordResponse> {
+  const response = await request.patch<RepairRecordResponse>(`/api/repairs/${repairId}/workflow`, payload, {
+    headers: { 'X-Skip-Global-Error': 'true' },
   });
   return response.data;
 }

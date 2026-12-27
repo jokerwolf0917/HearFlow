@@ -16,7 +16,7 @@ import {
 import { Avatar, Dropdown, Layout, Menu } from 'antd';
 import type { MenuProps } from 'antd';
 import type { ReactNode } from 'react';
-import { useMemo } from 'react';
+import { Suspense, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 
@@ -271,7 +271,7 @@ export function MainLayout(): JSX.Element {
       <Layout style={{ background: '#f5f7fb', minWidth: 0, overflowX: 'hidden', marginLeft: 226 }}>
         <Content style={{ padding: '12px 16px 16px', minWidth: 0, overflowX: 'hidden' }}>
           <div style={{ maxWidth: 1160, margin: '0 auto', width: '100%', minWidth: 0 }}>
-            <Outlet />
+            <Suspense fallback={<div role="status" className="p-6 text-slate-500">{isZh ? '正在加载…' : 'Loading…'}</div>}><Outlet /></Suspense>
           </div>
         </Content>
       </Layout>

@@ -246,12 +246,14 @@ async def get_customer_details(
     if customer is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="客户不存在")
 
-    if (
-        current_employee.role != EmployeeRole.ADMIN
-        and current_employee.store_id is not None
-        and customer.primary_store_id not in {None, current_employee.store_id}
-    ):
+    scoped_store_id = await _resolve_store_scope(
+        session=session, current_employee=current_employee, requested_store_id=None,
+    )
+    if scoped_store_id is not None and customer.primary_store_id != scoped_store_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="只能查看当前门店的客户")
+
+    def visible_record(record):
+        return scoped_store_id is None or record.store_id == scoped_store_id
 
     transactions = [
         StockTransactionResponse(
@@ -278,7 +280,7 @@ async def get_customer_details(
             remark=transaction.remark,
         )
         for transaction in sorted(customer.stock_transactions, key=lambda item: item.transaction_date, reverse=True)
-        if transaction.type == TransactionType.SALE
+        if transaction.type == TransactionType.SALE and visible_record(transaction)
     ]
 
     repairs = [
@@ -296,6 +298,7 @@ async def get_customer_details(
             handled_by_name=repair.handler.username if repair.handler else None,
         )
         for repair in sorted(customer.repairs, key=lambda item: item.due_date)
+        if visible_record(repair)
     ]
 
     fitting_records = [
@@ -314,6 +317,7 @@ async def get_customer_details(
             created_by_name=fitting.creator.username if fitting.creator else None,
         )
         for fitting in sorted(customer.fitting_records, key=lambda item: item.fitting_date, reverse=True)
+        if visible_record(fitting)
     ]
 
     base = _serialize_customer(customer)

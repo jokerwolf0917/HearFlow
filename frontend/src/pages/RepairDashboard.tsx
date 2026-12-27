@@ -1,6 +1,6 @@
 import { DownloadOutlined, PlusOutlined, SearchOutlined, UploadOutlined } from '@ant-design/icons';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Button, Card, DatePicker, Form, Input, Modal, Popover, Select, Space, Table, Tag, Upload, message } from 'antd';
+import { Alert, Button, Card, DatePicker, Drawer, Empty, Form, Input, Modal, Popover, Select, Space, Table, Tag, Timeline, Upload, message } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs, { type Dayjs } from 'dayjs';
 import { useEffect, useMemo, useState } from 'react';
@@ -12,11 +12,17 @@ import {
   createRepairRecord,
   exportRepairs,
   getCustomers,
-  getRepairs,
+  getRepairWorkbench,
+  getRepairWorkflow,
   importRepairs,
+  updateRepairWorkflow,
+  type RepairQueue,
+  type RepairStatus,
+  type RepairWorkflowUpdate,
   type RepairRecordResponse,
 } from '../services/api';
 import { getStores, type IStore } from '../services/store';
+import { normalizeApiErrorMessage, type ApiErrorResponse } from '../utils/request';
 
 type StoreFilterValue = 'ALL' | string;
 
@@ -28,6 +34,12 @@ interface RepairFormValues {
   due_date: Dayjs;
   issue_description?: string;
   status: 'PENDING' | 'FACTORY' | 'DELIVERED';
+}
+
+interface WorkflowFormValues {
+  status: RepairStatus;
+  due_date: Dayjs;
+  note?: string;
 }
 
 interface RepairCopy {
@@ -239,12 +251,12 @@ function renderStatusTag(status: RepairRecordResponse['status'], copy: RepairCop
   return <Tag color="warning">{copy.status.pending}</Tag>;
 }
 
-function renderDueDate(status: RepairRecordResponse['status'], dueDate: string, copy: RepairCopy, locale: string): JSX.Element {
+function renderDueDate(status: RepairRecordResponse['status'], dueDate: string, copy: RepairCopy, locale: string, reportDate: string): JSX.Element {
   if (status === 'DELIVERED') {
-    return <Tag color="success">{copy.status.delivered}</Tag>;
+    return <span>{formatDate(dueDate, locale)}</span>;
   }
 
-  const today = dayjs().startOf('day');
+  const today = dayjs(reportDate).startOf('day');
   const due = dayjs(dueDate).startOf('day');
   const diffDays = due.diff(today, 'day');
 
@@ -271,7 +283,7 @@ function renderDueDate(status: RepairRecordResponse['status'], dueDate: string, 
 
 function renderRepairPreview(record: RepairRecordResponse, copy: RepairCopy, locale: string): JSX.Element {
   return (
-    <div className="w-[320px]">
+    <div className="w-[320px] max-w-full">
       <div className="mb-3">
         <div className="text-sm font-semibold text-slate-900">{record.customer_name || copy.untitledCustomer}</div>
         <div className="mt-1 text-xs text-slate-500">{record.customer_phone || '-'}</div>
@@ -321,7 +333,15 @@ export function RepairDashboard(): JSX.Element {
   const locale = isZh ? 'zh-cn' : 'en-au';
   const copy = useMemo(() => getCopy(isZh), [isZh]);
   const [createOpen, setCreateOpen] = useState(false);
+  const [queue, setQueue] = useState<RepairQueue>('open');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
+  const [reportDate, setReportDate] = useState(() => dayjs().format('YYYY-MM-DD'));
+  const [workflowRecord, setWorkflowRecord] = useState<RepairRecordResponse | null>(null);
+  const [workflowConflict, setWorkflowConflict] = useState(false);
+  const [workflowForm] = Form.useForm<WorkflowFormValues>();
   const [form] = Form.useForm<RepairFormValues>();
+  const formStoreId = Form.useWatch('store_id', form);
   const queryClient = useQueryClient();
   const { employee } = useAuth();
   const isAdmin = employee?.role === 'ADMIN';
@@ -350,23 +370,91 @@ export function RepairDashboard(): JSX.Element {
     isAdmin ? (selectedStore === 'ALL' ? undefined : selectedStore) : employee?.store_id ?? undefined;
 
   const repairsQuery = useQuery({
-    queryKey: ['repairs', searchKeyword, effectiveStoreId],
+    queryKey: ['repairs', 'workbench', employee?.id, searchKeyword, effectiveStoreId, queue, reportDate, page, pageSize],
     queryFn: () =>
-      getRepairs({
+      getRepairWorkbench({
         search: searchKeyword || undefined,
         store_id: effectiveStoreId,
+        queue,
+        as_of: reportDate,
+        page,
+        page_size: pageSize,
       }),
+    enabled: Boolean(employee),
+    refetchInterval: 60_000,
+  });
+  const historyQuery = useQuery({
+    queryKey: ['repair-workflow', employee?.id, workflowRecord?.id],
+    queryFn: () => getRepairWorkflow(workflowRecord!.id),
+    enabled: Boolean(employee && workflowRecord),
   });
 
+  useEffect(() => {
+    const lastPage = Math.max(1, Math.ceil((repairsQuery.data?.total ?? 0) / pageSize));
+    if (repairsQuery.data && page > lastPage) setPage(lastPage);
+  }, [repairsQuery.data, page, pageSize]);
+
+  // Refresh the calendar date at local midnight for users who leave the screen open.
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      const today = dayjs().format('YYYY-MM-DD');
+      setReportDate((previous) => previous === today ? previous : today);
+    }, 60_000);
+    return () => window.clearInterval(interval);
+  }, []);
+
   const customersQuery = useQuery({
-    queryKey: ['customers', 'repair-form-options', effectiveStoreId],
+    queryKey: ['customers', 'repair-form-options', employee?.id, formStoreId],
     queryFn: () =>
       getCustomers({
         page: 1,
         page_size: 100,
-        store_id: effectiveStoreId,
+        store_id: formStoreId,
       }),
+    enabled: Boolean(createOpen && formStoreId),
   });
+
+  function openWorkflow(record: RepairRecordResponse): void {
+    setWorkflowConflict(false);
+    setWorkflowRecord(record);
+    workflowForm.setFieldsValue({
+      status: record.status,
+      due_date: dayjs(record.due_date),
+      note: '',
+    });
+  }
+
+  const workflowMutation = useMutation({
+    mutationFn: (values: WorkflowFormValues) => {
+      if (!workflowRecord) throw new Error('No repair selected');
+      const dueDate = values.due_date.format('YYYY-MM-DD');
+      const payload: RepairWorkflowUpdate = {
+        expected_status: workflowRecord.status,
+        expected_due_date: workflowRecord.due_date,
+        status: values.status === workflowRecord.status ? undefined : values.status,
+        due_date: dueDate === workflowRecord.due_date ? undefined : dueDate,
+        note: values.note?.trim() || undefined,
+      };
+      return updateRepairWorkflow(workflowRecord.id, payload);
+    },
+    onSuccess: async (record) => {
+      messageApi.success(isZh ? '维修跟进已保存' : 'Repair follow-up saved');
+      openWorkflow(record);
+      await queryClient.invalidateQueries({ queryKey: ['repairs'] });
+      await queryClient.invalidateQueries({ queryKey: ['repair-workflow'] });
+      await queryClient.invalidateQueries({ queryKey: ['customer-details'] });
+    },
+    onError: (error: unknown) => {
+      const response = (error as { response?: { status?: number; data?: ApiErrorResponse } })?.response;
+      if (response?.status === 409) {
+        setWorkflowConflict(true);
+        void queryClient.invalidateQueries({ queryKey: ['repairs'] });
+        void queryClient.invalidateQueries({ queryKey: ['repair-workflow'] });
+      }
+      messageApi.error(normalizeApiErrorMessage(response?.data, isZh ? '维修跟进保存失败' : 'Failed to save repair follow-up'));
+    },
+  });
+
 
   const createMutation = useMutation({
     mutationFn: (values: RepairFormValues) =>
@@ -438,13 +526,16 @@ export function RepairDashboard(): JSX.Element {
     [customersQuery.data],
   );
 
-  const sortedData = useMemo(
-    () =>
-      [...(repairsQuery.data ?? [])].sort(
-        (left, right) => dayjs(left.due_date).valueOf() - dayjs(right.due_date).valueOf(),
-      ),
-    [repairsQuery.data],
-  );
+  const queueOptions: Array<{ value: RepairQueue; label: string; color: string }> = [
+    { value: 'open', label: isZh ? '待处理' : 'Open repairs', color: 'text-blue-700' },
+    { value: 'overdue', label: isZh ? '已超期' : 'Overdue', color: 'text-red-700' },
+    { value: 'today', label: isZh ? '今日到期' : 'Due today', color: 'text-amber-700' },
+    { value: 'due_soon', label: isZh ? '未来 3 天' : 'Next 3 days', color: 'text-amber-700' },
+    { value: 'upcoming', label: isZh ? '之后到期' : 'Later', color: 'text-slate-700' },
+    { value: 'delivered', label: isZh ? '已交付' : 'Delivered', color: 'text-green-700' },
+    { value: 'all', label: isZh ? '全部记录' : 'All records', color: 'text-slate-700' },
+  ];
+
 
   const columns: ColumnsType<RepairRecordResponse> = useMemo(
     () => [
@@ -486,7 +577,6 @@ export function RepairDashboard(): JSX.Element {
         dataIndex: 'receive_date',
         key: 'receive_date',
         width: 140,
-        sorter: (left, right) => dayjs(left.receive_date).valueOf() - dayjs(right.receive_date).valueOf(),
         render: (value: string) => formatDate(value, locale),
       },
       {
@@ -494,9 +584,7 @@ export function RepairDashboard(): JSX.Element {
         dataIndex: 'due_date',
         key: 'due_date',
         width: 220,
-        defaultSortOrder: 'ascend',
-        sorter: (left, right) => dayjs(left.due_date).valueOf() - dayjs(right.due_date).valueOf(),
-        render: (value: string, record) => renderDueDate(record.status, value, copy, locale),
+        render: (value: string, record) => renderDueDate(record.status, value, copy, locale, reportDate),
       },
       {
         title: copy.table.status,
@@ -505,8 +593,18 @@ export function RepairDashboard(): JSX.Element {
         width: 120,
         render: (value: RepairRecordResponse['status']) => renderStatusTag(value, copy),
       },
+      {
+        title: isZh ? '操作' : 'Actions',
+        key: 'workflow',
+        width: 140,
+        render: (_, record) => (
+          <Button type="link" onClick={() => openWorkflow(record)}>
+            {record.status === 'DELIVERED' ? (isZh ? '查看记录' : 'View history') : (isZh ? '跟进维修' : 'Follow up')}
+          </Button>
+        ),
+      },
     ],
-    [copy, locale],
+    [copy, locale, reportDate, isZh, workflowForm],
   );
 
   function openCreateModal(): void {
@@ -521,12 +619,15 @@ export function RepairDashboard(): JSX.Element {
   }
 
   function handleSearch(): void {
+    setPage(1);
     setSearchKeyword(searchInput.trim());
   }
 
   function handleReset(): void {
     setSearchInput('');
     setSearchKeyword('');
+    setPage(1);
+    setQueue('open');
     if (isAdmin) {
       setSelectedStore(preferredAdminStore === null ? 'ALL' : preferredAdminStore);
     }
@@ -546,7 +647,7 @@ export function RepairDashboard(): JSX.Element {
                 options={storeOptions}
                 loading={storesQuery.isLoading}
                 disabled={!isAdmin}
-                onChange={(value) => setSelectedStore(value)}
+                onChange={(value) => { setSelectedStore(value); setPage(1); }}
               />
               <Input
                 allowClear
@@ -593,16 +694,104 @@ export function RepairDashboard(): JSX.Element {
             </div>
           </div>
 
+          <div className="space-y-3">
+            <div>
+              <h2 className="mb-1 text-lg font-semibold">{isZh ? '维修跟进工作台' : 'Repair workbench'}</h2>
+              <p className="m-0 text-xs text-slate-500">
+                {isZh ? '按到期时间优先处理；统计与当前门店及搜索匹配。日期基准：' : 'Prioritized by due date. Counts match your store and search. As of: '}
+                {reportDate}
+              </p>
+            </div>
+            <div className="grid grid-cols-2 gap-2 md:grid-cols-4 xl:grid-cols-7">
+              {queueOptions.map((option) => (
+                <button
+                  type="button"
+                  key={option.value}
+                  aria-pressed={queue === option.value}
+                  className={`rounded-lg border p-3 text-left transition hover:border-blue-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-600 ${queue === option.value ? 'border-blue-500 bg-blue-50' : 'border-slate-200 bg-white'}`}
+                  onClick={() => { setQueue(option.value); setPage(1); }}
+                >
+                  <div className="text-xs font-medium text-slate-600">{option.label}</div>
+                  <div className={`mt-1 text-2xl font-semibold ${option.color}`}>{repairsQuery.data?.summary[option.value] ?? '—'}</div>
+                </button>
+              ))}
+            </div>
+          </div>
+          {repairsQuery.isError ? (
+            <Alert type="error" showIcon message={isZh ? '无法加载维修工作台' : 'Unable to load the repair workbench'} action={<Button onClick={() => void repairsQuery.refetch()}>{isZh ? '重试' : 'Retry'}</Button>} />
+          ) : null}
           <Table<RepairRecordResponse>
             rowKey="id"
             columns={columns}
-            dataSource={sortedData}
+            dataSource={repairsQuery.data?.items ?? []}
             loading={repairsQuery.isLoading || repairsQuery.isFetching}
-            pagination={{ pageSize: 10, showSizeChanger: true }}
+            pagination={{
+              current: page, pageSize, total: repairsQuery.data?.total ?? 0, showSizeChanger: true,
+              pageSizeOptions: [10, 20, 50, 100],
+              onChange: (nextPage, nextSize) => { setPage(nextSize === pageSize ? nextPage : 1); setPageSize(nextSize); },
+            }}
             scroll={{ x: 1100 }}
           />
         </Space>
       </Card>
+
+      <Drawer
+        title={isZh ? '维修跟进及历史' : 'Repair follow-up and history'}
+        open={Boolean(workflowRecord)}
+        width={Math.min(540, window.innerWidth)}
+        onClose={() => { if (!workflowMutation.isPending) setWorkflowRecord(null); }}
+        destroyOnClose
+      >
+        {workflowRecord ? (
+          <Space direction="vertical" size="large" className="w-full">
+            {renderRepairPreview(workflowRecord, copy, locale)}
+            {workflowRecord.status !== 'DELIVERED' ? (
+              <>
+                {workflowConflict ? (
+                  <Alert type="warning" showIcon message={isZh ? '记录已被更新，请关闭并重新打开以获取最新状态。' : 'Record changed. Close and reopen to get the latest status.'} />
+                ) : null}
+                <Form<WorkflowFormValues> form={workflowForm} layout="vertical" onFinish={(values) => workflowMutation.mutate(values)}>
+                  <Form.Item name="status" label={copy.modal.status} rules={[{ required: true }]}>
+                    <Select options={[
+                      { label: copy.status.pending, value: 'PENDING' },
+                      { label: copy.status.factory, value: 'FACTORY' },
+                      { label: copy.status.delivered, value: 'DELIVERED' },
+                    ]} />
+                  </Form.Item>
+                  <Form.Item name="due_date" label={copy.modal.dueDate} rules={[{ required: true }]}>
+                    <DatePicker className="w-full" disabledDate={(value) => value.isBefore(dayjs(workflowRecord.receive_date), 'day')} />
+                  </Form.Item>
+                  <Form.Item name="note" label={isZh ? '跟进记录' : 'Follow-up note'}>
+                    <Input.TextArea rows={3} maxLength={500} showCount placeholder={isZh ? '例如：已人工联系客户，等待返厂反馈' : 'For example: customer contacted manually, awaiting factory update'} />
+                  </Form.Item>
+                  <div className="mb-3 text-xs text-slate-500">{isZh ? '保存状态、日期或跟进内容，自动记录操作员工。此操作不会发送消息。已交付记录为最终状态。' : 'Save changes or a follow-up note with the acting employee. No message is sent. Delivered is final.'}</div>
+                  <Button type="primary" htmlType="submit" loading={workflowMutation.isPending} disabled={workflowConflict}>
+                    {isZh ? '保存跟进' : 'Save follow-up'}
+                  </Button>
+                </Form>
+              </>
+            ) : <Alert type="success" message={isZh ? '维修已交付，历史记录只读。' : 'Delivered repair: history only.'} />}
+            <h3 className="text-sm font-semibold">{isZh ? '操作时间线' : 'Activity timeline'}</h3>
+            {historyQuery.isError ? (
+              <Alert type="error" message={isZh ? '无法加载历史' : 'Could not load history'} action={<Button onClick={() => void historyQuery.refetch()}>{isZh ? '重试' : 'Retry'}</Button>} />
+            ) : historyQuery.isLoading ? (
+              <div className="text-slate-500">{isZh ? '正在加载…' : 'Loading…'}</div>
+            ) : historyQuery.data?.length ? (
+              <Timeline items={historyQuery.data.map((event) => ({
+                key: event.id,
+                children: (
+                  <div className="space-y-1">
+                    <div className="font-medium">{event.actor_name} <span className="text-xs font-normal text-slate-400">{dayjs(event.created_at).format('YYYY-MM-DD HH:mm')}</span></div>
+                    {event.previous_status !== event.new_status ? <Space>{renderStatusTag(event.previous_status, copy)} → {renderStatusTag(event.new_status, copy)}</Space> : null}
+                    {event.previous_due_date !== event.new_due_date ? <div>{copy.modal.dueDate}: {event.previous_due_date} → {event.new_due_date}</div> : null}
+                    {event.note ? <div className="whitespace-pre-wrap break-words">{event.note}</div> : null}
+                  </div>
+                ),
+              }))} />
+            ) : <Empty description={isZh ? '暂无跟进记录' : 'No follow-up records yet'} image={Empty.PRESENTED_IMAGE_SIMPLE} />}
+          </Space>
+        ) : null}
+      </Drawer>
 
       <Modal
         title={copy.modal.title}
@@ -619,13 +808,14 @@ export function RepairDashboard(): JSX.Element {
           onFinish={(values) => void createMutation.mutateAsync(values)}
         >
           <Form.Item name="customer_id" label={copy.modal.customer} rules={[{ required: true, message: copy.modal.validateCustomer }]}>
-            <Select showSearch optionFilterProp="label" placeholder={copy.modal.customerPlaceholder} options={customerOptions} />
+            <Select showSearch optionFilterProp="label" placeholder={copy.modal.customerPlaceholder} options={customerOptions} loading={customersQuery.isFetching} disabled={!formStoreId} />
           </Form.Item>
           <Form.Item name="store_id" label={copy.modal.store} rules={[{ required: true, message: copy.modal.validateStore }]}>
             <Select
               placeholder={copy.modal.storePlaceholder}
               options={(storesQuery.data ?? []).map((store) => ({ label: store.name, value: store.id }))}
               disabled={!isAdmin}
+              onChange={() => form.setFieldValue('customer_id', undefined)}
             />
           </Form.Item>
           <Form.Item
@@ -645,7 +835,14 @@ export function RepairDashboard(): JSX.Element {
           <Form.Item
             name="due_date"
             label={copy.modal.dueDate}
-            rules={[{ required: true, message: copy.modal.validateDueDate }]}
+            dependencies={['receive_date']}
+            rules={[
+              { required: true, message: copy.modal.validateDueDate },
+              ({ getFieldValue }) => ({
+                validator: (_, value: Dayjs | undefined) => !value || !getFieldValue('receive_date') || !value.isBefore(getFieldValue('receive_date'), 'day')
+                  ? Promise.resolve() : Promise.reject(new Error(isZh ? '预计交付日不能早于送修日' : 'Due date cannot precede received date')),
+              }),
+            ]}
           >
             <DatePicker className="w-full" />
           </Form.Item>
